@@ -93,6 +93,11 @@ func WithRequiredAppPin(required bool) ServerOption {
 	return func(s *sts) { s.requireAppPin = required }
 }
 
+// WithOrgPolicyOnly refuses scopes that would read a repository trust policy.
+func WithOrgPolicyOnly(enabled bool) ServerOption {
+	return func(s *sts) { s.orgPolicyOnly = enabled }
+}
+
 var trustPolicies = expirablelru.NewLRU[cacheTrustPolicyKey, string](200, nil, time.Minute*5)
 var staleTrustPolicies = expirablelru.NewLRU[cacheTrustPolicyKey, string](200, nil, time.Hour)
 
@@ -207,6 +212,9 @@ type sts struct {
 
 	// requireAppPin rejects trust policies without app or app_pattern.
 	requireAppPin bool
+
+	// orgPolicyOnly refuses scopes that would read a repository trust policy.
+	orgPolicyOnly bool
 
 	// orgIssuerFlight collapses concurrent org-allowlist lookups for the same
 	// owner into one enumeration. Its zero value is ready to use.
@@ -1041,6 +1049,9 @@ func (s *sts) lookupInstallAndTrustPolicy(ctx context.Context, scope, identity, 
 	scopedToRepo := owner != "."
 	if !scopedToRepo {
 		owner, repo = repo, s.policyRepo()
+	}
+	if s.orgPolicyOnly && repo != s.policyRepo() {
+		return nil, 0, nil, nil, status.Error(codes.PermissionDenied, "repository trust policies are disabled")
 	}
 
 	// If the repo is the org policy repo, then parse with an org policy even
