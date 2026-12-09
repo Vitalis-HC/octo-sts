@@ -32,9 +32,10 @@ func TestEligibleAppsScopesSelectorsToConfiguredPool(t *testing.T) {
 		{name: "remote name", app: "ci-remote", members: local, code: codes.FailedPrecondition},
 		{name: "remote numeric ID", app: "103", members: local, code: codes.FailedPrecondition},
 		{name: "remote-only pattern", pattern: "ci-remote", members: local, code: codes.FailedPrecondition},
-		{name: "unpinned", members: local},
+		{name: "unpinned", members: local, code: codes.FailedPrecondition},
+		{name: "unpinned in a one-app pool", members: map[int64]bool{101: true}, code: codes.FailedPrecondition},
 		{name: "empty pool", pattern: "ci-.*", members: map[int64]bool{}, code: codes.FailedPrecondition},
-		{name: "empty pool unpinned", members: map[int64]bool{}},
+		{name: "empty pool unpinned", members: map[int64]bool{}, code: codes.FailedPrecondition},
 		{name: "nil membership fails closed for pattern", pattern: "ci-.*", code: codes.FailedPrecondition},
 		{name: "nil membership fails closed for named app", app: "ci-remote", code: codes.FailedPrecondition},
 	} {

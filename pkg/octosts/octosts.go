@@ -479,7 +479,8 @@ func (s *sts) putSticky(ctx context.Context, key string, id int64, scope, identi
 // eligibleApps resolves the policy's app pin to configured app IDs in the
 // selected owner's pool. Configured membership includes apps whose lookup
 // currently fails, so incomplete installation results cannot narrow the pin.
-// Returns nil when the policy does not restrict apps.
+// An unpinned policy is allowed only when at most one app is configured.
+// In that case eligibleApps returns a nil map.
 func (s *sts) eligibleApps(pool *ghinstall.OrgPool, owner string, tp *TrustPolicy) (map[int64]bool, error) {
 	switch {
 	case tp.App != "":
@@ -507,6 +508,8 @@ func (s *sts) eligibleApps(pool *ghinstall.OrgPool, owner string, tp *TrustPolic
 			return nil, status.Errorf(codes.FailedPrecondition, "trust policy app_pattern %q matches no configured apps for %q", tp.AppPattern, owner)
 		}
 		return eligible, nil
+	case len(s.apps.IDs) > 1:
+		return nil, status.Errorf(codes.FailedPrecondition, "trust policy must set app or app_pattern when more than one app is configured")
 	}
 	return nil, nil
 }

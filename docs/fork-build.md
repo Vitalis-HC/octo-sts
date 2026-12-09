@@ -44,3 +44,7 @@ uses that app for organization and repository trust-policy reads. Its
 installation needs Contents read access to each policy repository. With
 `APP_CONFIG_FILE`, the reader must belong to the policy owner's app pool.
 The trust policy still determines which apps may mint the exchange token.
+
+When more than one GitHub App is configured, each trust policy must set
+`app` or `app_pattern` to allow token exchange. A single-app deployment may
+use an unpinned trust policy.
