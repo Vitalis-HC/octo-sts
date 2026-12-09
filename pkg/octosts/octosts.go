@@ -80,6 +80,11 @@ func NewSecurityTokenServiceServer(router *ghinstall.OrgRouter, sticky stickysto
 	return s
 }
 
+// WithPolicyReaderApp uses one configured app for trust-policy reads. Zero uses the pool picker.
+func WithPolicyReaderApp(id int64) ServerOption {
+	return func(s *sts) { s.policyReaderAppID = id }
+}
+
 var trustPolicies = expirablelru.NewLRU[cacheTrustPolicyKey, string](200, nil, time.Minute*5)
 var staleTrustPolicies = expirablelru.NewLRU[cacheTrustPolicyKey, string](200, nil, time.Hour)
 
@@ -146,6 +151,7 @@ type sts struct {
 	metrics               bool
 	baseURL               string
 	orgPolicyRepo         string
+	policyReaderAppID     int64
 	// policyDir is the directory, relative to the repository root, holding
 	// trust policies and the org trusted-issuer allowlist. Empty means
 	// DefaultPolicyDir.
@@ -211,9 +217,15 @@ func (s *sts) managerFor(owner string) (ghinstall.Manager, error) {
 }
 
 type cacheTrustPolicyKey struct {
-	owner    string
-	repo     string
-	identity string
+	// Keep shared caches and read flights scoped to the configured reader.
+	readerAppID int64
+	owner       string
+	repo        string
+	identity    string
+}
+
+func (k cacheTrustPolicyKey) String() string {
+	return fmt.Sprintf("{%s %s %s}", k.owner, k.repo, k.identity)
 }
 
 // Exchange implements pboidc.SecurityTokenServiceServer
@@ -420,7 +432,8 @@ func hasChecksWrite(perms github.InstallationPermissions) bool {
 
 // getExchangeInstall picks the installation for the token exchange, in
 // precedence order: the policy's app pin, the persisted sticky installation
-// for checks:write policies, then the installation that read the policy.
+// for checks:write policies, then the pool picker (whose result is reused
+// from the policy read when there is no dedicated reader).
 func (s *sts) getExchangeInstall(ctx context.Context, pool *ghinstall.OrgPool, owner, scope, identity, subject string, tp *TrustPolicy, readAtr *ghinstallation.AppsTransport, readID int64) (*ghinstallation.AppsTransport, int64, error) {
 	eligible, err := s.eligibleApps(pool, owner, tp)
 	if err != nil {
@@ -432,6 +445,9 @@ func (s *sts) getExchangeInstall(ctx context.Context, pool *ghinstall.OrgPool, o
 	}
 
 	if s.sticky == nil || !checksWrite {
+		if s.policyReaderAppID != 0 {
+			return pool.M.Get(ctx, owner, scope, identity)
+		}
 		return readAtr, readID, nil
 	}
 
@@ -819,15 +835,21 @@ func (s *sts) lookupInstallAndTrustPolicy(ctx context.Context, scope, identity, 
 		return nil, 0, nil, nil, err
 	}
 
-	tpKey := cacheTrustPolicyKey{owner: owner, repo: repo, identity: identity}
+	tpKey := cacheTrustPolicyKey{owner: owner, repo: repo, identity: identity, readerAppID: s.policyReaderAppID}
 
 	if cached, ok := trustPolicies.Get(tpKey); ok && cached == negativeCacheConst {
 		clog.InfoContextf(ctx, "negative cache hit for %s", tpKey)
 		return nil, 0, nil, nil, status.Errorf(codes.NotFound, "unable to find trust policy for %q", tpKey.identity)
 	}
 
-	// Read the trust policy using any available installation in this org's pool.
-	readAtr, readID, err := pool.M.Get(ctx, owner, scope, identity)
+	reader := pool.M
+	if s.policyReaderAppID != 0 {
+		reader = pool.AppManagers[s.policyReaderAppID]
+		if reader == nil {
+			return nil, 0, nil, nil, status.Errorf(codes.FailedPrecondition, "policy reader app is not configured for %q", owner)
+		}
+	}
+	readAtr, readID, err := reader.Get(ctx, owner, scope, identity)
 	if err != nil {
 		return nil, 0, nil, nil, err
 	}
@@ -835,10 +857,8 @@ func (s *sts) lookupInstallAndTrustPolicy(ctx context.Context, scope, identity, 
 	// Enforce the organization trusted-issuer allowlist before spending a policy
 	// read or a second token mint on an issuer we may reject.
 	//
-	// This runs AFTER pool.M.Get even though it ignores its return values: Get's
-	// negative install cache rejects an owner the App is not installed on before
-	// we do any allowlist work, which bounds the API amplification an arbitrary
-	// caller-supplied scope can drive.
+	// Run the installation lookup first so its negative cache can reject
+	// unknown owners before an arbitrary scope triggers allowlist work.
 	decision, err := s.checkOrgTrustedIssuers(ctx, owner, issuer)
 	if err != nil {
 		return nil, 0, nil, decision, err
@@ -870,11 +890,11 @@ func (s *sts) lookupInstallAndTrustPolicy(ctx context.Context, scope, identity, 
 	return atr, id, otp, decision, nil
 }
 
-// lookupTrustPolicyWithRetry fetches the trust policy, retrying with
-// different installations from the pool if the first attempt is rate-limited.
+// lookupTrustPolicyWithRetry fetches the trust policy. Without a dedicated
+// reader, a rate-limited attempt can retry through other installations.
 func (s *sts) lookupTrustPolicyWithRetry(ctx context.Context, pool *ghinstall.OrgPool, atr *ghinstallation.AppsTransport, id int64, owner, scope, identity string, tpKey cacheTrustPolicyKey, tp trustPolicy) (*ghinstallation.AppsTransport, int64, error) {
 	err := s.lookupTrustPolicy(ctx, atr, id, tpKey, tp)
-	if !isRateLimit(err) || pool.AppCount <= 1 {
+	if !isRateLimit(err) || pool.AppCount <= 1 || s.policyReaderAppID != 0 {
 		return atr, id, err
 	}
 
@@ -1044,7 +1064,7 @@ type policyReadResult struct {
 // bounded number of times so a stream of flights led from a limited
 // installation cannot hold it indefinitely.
 func (s *sts) fetchTrustPolicyRawAfterCacheMiss(ctx context.Context, base *ghinstallation.AppsTransport, install int64, tpKey cacheTrustPolicyKey) (string, error) {
-	key := fmt.Sprintf("%q/%q/%q", tpKey.owner, tpKey.repo, tpKey.identity)
+	key := fmt.Sprintf("%d/%q/%q/%q", tpKey.readerAppID, tpKey.owner, tpKey.repo, tpKey.identity)
 	for rejoins := 0; ; rejoins++ {
 		ch := policyReadFlight.DoChan(key, func() (any, error) {
 			raw, err := s.leadPolicyRead(ctx, base, install, tpKey)

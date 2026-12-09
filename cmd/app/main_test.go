@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/octo-sts/app/pkg/envconfig"
@@ -99,4 +100,39 @@ func TestBuildRouterAppMembership(t *testing.T) {
 			t.Errorf("pool IDs = %v, global IDs = %v, total = %d; want %v and total %d", pool.AppIDs, apps.IDs, total, want, len(want))
 		}
 	})
+}
+
+func TestStartupRejectsUnconfiguredPolicyReader(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	for _, yaml := range []bool{false, true} {
+		t.Run(fmt.Sprintf("yaml=%t", yaml), func(t *testing.T) {
+			t.Setenv("PORT", "-1")
+			t.Setenv("METRICS", "false")
+			t.Setenv("STS_DOMAIN", "octosts")
+			t.Setenv("GITHUB_APP_IDS", "101")
+			t.Setenv("OCTOSTS_POLICY_READER_APP_ID", "102")
+			t.Setenv("APP_CONFIG_FILE", "")
+			t.Setenv("KMS_KEYS", "")
+			t.Setenv("APP_SECRET_CERTIFICATE_FILE", "")
+			t.Setenv("APP_SECRET_CERTIFICATE_ENV_VAR", string(keyPEM))
+			if yaml {
+				path := filepath.Join(t.TempDir(), "apps.yaml")
+				config := fmt.Sprintf("orgs:\n- name: org\n  apps:\n  - app_id: 101\n    private_key: %q\n", keyPEM)
+				if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("APP_CONFIG_FILE", path)
+			}
+			defer func() {
+				if got := fmt.Sprint(recover()); !strings.Contains(got, "OCTOSTS_POLICY_READER_APP_ID 102 is not a configured app") {
+					t.Errorf("startup error = %q, want unconfigured policy reader error", got)
+				}
+			}()
+			main()
+		})
+	}
 }

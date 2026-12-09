@@ -86,6 +86,14 @@ func main() {
 		defer c.Close() //nolint:errcheck // released at process shutdown
 	}
 
+	var policyReaderAppID int64
+	if appCfg.PolicyReaderAppID != nil {
+		policyReaderAppID = *appCfg.PolicyReaderAppID
+		if !apps.IDs[policyReaderAppID] {
+			log.Panicf("OCTOSTS_POLICY_READER_APP_ID %d is not a configured app", policyReaderAppID)
+		}
+	}
+
 	// Sticky store is shared across all org pools. Installation IDs are
 	// globally unique within GitHub, so a single store has no key collisions
 	// across orgs. Only enable when there are multiple apps in flight; with
@@ -110,7 +118,7 @@ func main() {
 		log.Panic(err)
 	}
 
-	pboidc.RegisterSecurityTokenServiceServer(d.Server, octosts.NewSecurityTokenServiceServer(router, sticky, apps, ceclient, appCfg.Domain, baseCfg.Metrics, baseCfg.GitHubBaseURL, appCfg.OrgPolicyRepo, appCfg.PolicyDir, baseCfg.AllowedIssuers, octosts.WithRequiredAuditDelivery(appCfg.RequireAuditDelivery), octosts.WithRequiredTrustedIssuers(appCfg.RequireTrustedIssuers)))
+	pboidc.RegisterSecurityTokenServiceServer(d.Server, octosts.NewSecurityTokenServiceServer(router, sticky, apps, ceclient, appCfg.Domain, baseCfg.Metrics, baseCfg.GitHubBaseURL, appCfg.OrgPolicyRepo, appCfg.PolicyDir, baseCfg.AllowedIssuers, octosts.WithRequiredAuditDelivery(appCfg.RequireAuditDelivery), octosts.WithRequiredTrustedIssuers(appCfg.RequireTrustedIssuers), octosts.WithPolicyReaderApp(policyReaderAppID)))
 	if err := d.RegisterHandler(ctx, pboidc.RegisterSecurityTokenServiceHandlerFromEndpoint); err != nil {
 		log.Panicf("failed to register gateway endpoint: %v", err)
 	}
@@ -141,14 +149,18 @@ func main() {
 // buildPool builds an OrgPool from managers and their configured app IDs, choosing
 // quota-aware round-robin when multiple apps are present and plain
 // round-robin otherwise (no quota data to consult with a single app).
-func buildPool(managers []ghinstall.Manager, appIDs map[int64]bool, quotaCfg *ghinstall.QuotaConfig) *ghinstall.OrgPool {
+func buildPool(managers []ghinstall.Manager, appManagers map[int64]ghinstall.Manager, quotaCfg *ghinstall.QuotaConfig) *ghinstall.OrgPool {
 	var m ghinstall.Manager
 	if len(managers) == 1 {
 		m = ghinstall.NewRoundRobin(managers)
 	} else {
 		m = ghinstall.NewRoundRobinWithQuota(managers, quotaCfg)
 	}
-	return &ghinstall.OrgPool{M: m, AppCount: len(managers), AppIDs: appIDs, Quota: quotaCfg}
+	appIDs := make(map[int64]bool, len(appManagers))
+	for id := range appManagers {
+		appIDs[id] = true
+	}
+	return &ghinstall.OrgPool{M: m, AppCount: len(managers), AppIDs: appIDs, AppManagers: appManagers, Quota: quotaCfg}
 }
 
 // buildRouterFromYAML loads the YAML config file and builds an OrgRouter
@@ -171,7 +183,7 @@ func buildRouterFromYAML(ctx context.Context, baseCfg *envConfig.EnvConfig, quot
 	totalApps := 0
 	for _, org := range cfg.Orgs {
 		managers := make([]ghinstall.Manager, 0, len(org.Apps))
-		appIDs := make(map[int64]bool, len(org.Apps))
+		appManagers := make(map[int64]ghinstall.Manager, len(org.Apps))
 		for _, app := range org.Apps {
 			var kmsClient kms.KMS
 			if app.KMSKey != "" {
@@ -190,9 +202,9 @@ func buildRouterFromYAML(ctx context.Context, baseCfg *envConfig.EnvConfig, quot
 				return nil, 0, octosts.AppSet{}, closers, err
 			}
 			managers = append(managers, m)
-			appIDs[app.AppID] = true
+			appManagers[app.AppID] = m
 		}
-		pools[org.Name] = buildPool(managers, appIDs, quotaCfg)
+		pools[org.Name] = buildPool(managers, appManagers, quotaCfg)
 		totalApps += len(managers)
 	}
 
@@ -207,7 +219,7 @@ func buildRouterFromEnv(ctx context.Context, baseCfg *envConfig.EnvConfig, quota
 	managers := make([]ghinstall.Manager, 0, len(baseCfg.AppIDs))
 	// KMS-skipped apps are deliberately excluded: they can never mint tokens,
 	// so a numeric pin naming one should fail as unconfigured.
-	appIDs := make(map[int64]bool, len(baseCfg.AppIDs))
+	appManagers := make(map[int64]ghinstall.Manager, len(baseCfg.AppIDs))
 	for i, appID := range baseCfg.AppIDs {
 		var kmsKey string
 		var kmsClient kms.KMS
@@ -233,17 +245,18 @@ func buildRouterFromEnv(ctx context.Context, baseCfg *envConfig.EnvConfig, quota
 			return nil, 0, octosts.AppSet{}, closers, err
 		}
 		managers = append(managers, m)
-		appIDs[appID] = true
+		appManagers[appID] = m
 	}
 	if len(managers) == 0 {
 		return nil, 0, octosts.AppSet{}, closers, fmt.Errorf("no apps with valid KMS keys configured")
 	}
 
-	// appIDs is aliased into both the pool and the AppSet; both treat it as
+	// AppIDs is shared by the pool and the AppSet; both treat it as
 	// read-only after construction.
+	pool := buildPool(managers, appManagers, quotaCfg)
 	return ghinstall.NewOrgRouter(map[string]*ghinstall.OrgPool{
-		ghinstall.WildcardOrg: buildPool(managers, appIDs, quotaCfg),
-	}), len(managers), octosts.AppSet{IDs: appIDs}, closers, nil
+		ghinstall.WildcardOrg: pool,
+	}), len(managers), octosts.AppSet{IDs: pool.AppIDs}, closers, nil
 }
 
 // Eventing is independent of metrics when receipt delivery is required.
