@@ -4,6 +4,7 @@
 package octosts
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -29,6 +30,8 @@ import (
 	"github.com/google/go-github/v88/github"
 	lru "github.com/hashicorp/golang-lru/v2"
 	expirablelru "github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
@@ -85,6 +88,11 @@ func WithPolicyReaderApp(id int64) ServerOption {
 	return func(s *sts) { s.policyReaderAppID = id }
 }
 
+// WithRequiredAppPin also requires an app pin in single-app deployments.
+func WithRequiredAppPin(required bool) ServerOption {
+	return func(s *sts) { s.requireAppPin = required }
+}
+
 var trustPolicies = expirablelru.NewLRU[cacheTrustPolicyKey, string](200, nil, time.Minute*5)
 var staleTrustPolicies = expirablelru.NewLRU[cacheTrustPolicyKey, string](200, nil, time.Hour)
 
@@ -97,6 +105,42 @@ var policyReadFlight singleflight.Group
 // stops waiting, but must not keep an installation token or a GitHub request
 // alive indefinitely. It is a var so tests can shorten it.
 var policyReadTimeout = 30 * time.Second
+
+// notFoundRereadDelays are the waits before each re-read of a trust policy
+// that GitHub reported missing. GitHub can answer 404 for a second or two
+// after an installation token is minted, so a single 404 must not seed the
+// negative cache: that fails every exchange for the identity for the cache's
+// 5 minutes (#1866). This applies whether or not the policy was read before,
+// since a new instance or an evicted entry has no stale copy to go by.
+//
+// Two re-reads keep the cost of a policy that really is missing (a typo, or a
+// caller trying names) to two extra contents reads on the same token, once
+// per negative-cache TTL. The total wait, about 4s, stays well inside
+// policyReadTimeout. A policy that is really gone still fails closed, after
+// the last re-read. It is a var so tests can shorten it.
+var notFoundRereadDelays = []time.Duration{
+	time.Second,
+	3 * time.Second,
+}
+
+// notFoundRereadTotal counts 404s on a trust policy read by how re-reading
+// them ended: "recovered" (a re-read found the policy), "not_found" (every
+// re-read was a 404) or "error" (a re-read failed another way, or the read's
+// deadline passed). known is "true" when the policy was read within the last
+// hour (it was still in staleTrustPolicies), so recovered with known="false"
+// shows how often a cold read hits GitHub's lag.
+var notFoundRereadTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "octosts_trust_policy_not_found_reread_total",
+	Help: "GitHub 404s for a trust policy, by the outcome of re-reading it and whether it was read within the last hour.",
+}, []string{"outcome", "known"})
+
+// stickyStoreErrorsTotal counts sticky store failures by operation ("get" or
+// "put"). A get error fails a checks:write exchange closed, and a put error
+// leaves the next exchange for that key with no mapping to follow.
+var stickyStoreErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "octosts_sticky_store_errors_total",
+	Help: "Sticky store errors on checks:write exchanges, by operation.",
+}, []string{"op"})
 
 // A shared read can hit policyReadTimeout after minting its short-lived token.
 // Give revocation its own small budget instead of using the expired read context.
@@ -160,6 +204,9 @@ type sts struct {
 	// allowedIssuers, when non-empty, confines OIDC discovery to these
 	// issuers. Empty means any issuer the trust policies allow.
 	allowedIssuers []string
+
+	// requireAppPin rejects trust policies without app or app_pattern.
+	requireAppPin bool
 
 	// orgIssuerFlight collapses concurrent org-allowlist lookups for the same
 	// owner into one enumeration. Its zero value is ready to use.
@@ -357,6 +404,13 @@ func (s *sts) Exchange(ctx context.Context, request *pboidc.ExchangeRequest) (_ 
 			e.Error = cerr.Error()
 			return status.Error(codes.PermissionDenied, "token does not match trust policy")
 		}
+		if tp.CallerRepository {
+			if cerr := tp.setCallerRepositoryScope(tok); cerr != nil {
+				clog.FromContext(ctx).Warnf("invalid caller repository claim: %v", cerr)
+				e.Error = cerr.Error()
+				return status.Error(codes.PermissionDenied, "caller repository claim is invalid")
+			}
+		}
 		return nil
 	}
 
@@ -368,16 +422,24 @@ func (s *sts) Exchange(ctx context.Context, request *pboidc.ExchangeRequest) (_ 
 
 	// Synthesize a token for the requested scope and permissions based on the
 	// trust policy.
-	atr := ghtransport.ForInstallation(base, e.InstallationID)
-	atr.InstallationTokenOptions = &github.InstallationTokenOptions{
-		Repositories:  e.TrustPolicy.Repositories,
-		RepositoryIDs: e.TrustPolicy.RepositoryIDs,
-		Permissions:   &e.TrustPolicy.Permissions,
+	mint := func(base *ghinstallation.AppsTransport, install int64) (string, error) {
+		atr := ghtransport.ForInstallation(base, install)
+		atr.InstallationTokenOptions = &github.InstallationTokenOptions{
+			Repositories:  e.TrustPolicy.Repositories,
+			RepositoryIDs: e.TrustPolicy.RepositoryIDs,
+			Permissions:   &e.TrustPolicy.Permissions,
+		}
+		// Enrich context so the httpmetrics transport labels the token exchange
+		// rate limit metrics with the specific installation consuming quota.
+		return atr.Token(ghtransport.EnrichContext(ctx, base.AppID(), install))
 	}
-	// Enrich context so the httpmetrics transport labels the token exchange
-	// rate limit metrics with the specific installation consuming quota.
-	ctx = ghtransport.EnrichContext(ctx, base.AppID(), e.InstallationID)
-	token, err := atr.Token(ctx)
+	token, err := mint(base, e.InstallationID)
+	if isRefusedMint(err) {
+		if id, rToken, ok := s.repointSticky(ctx, requestScope, request.GetIdentity(), tok.Subject, &e.TrustPolicy.TrustPolicy, e.InstallationID, mint); ok {
+			closeMintBody(err)
+			e.InstallationID, token, err = id, rToken, nil
+		}
+	}
 	if err != nil {
 		owner := path.Dir(requestScope)
 		if owner == "." {
@@ -452,7 +514,11 @@ func (s *sts) getExchangeInstall(ctx context.Context, pool *ghinstall.OrgPool, o
 	}
 
 	key := routekey.Key(scope, identity, subject)
-	if cachedID, ok, err := s.sticky.Get(ctx, key); err == nil && ok {
+	cachedID, ok, err := s.sticky.Get(ctx, key)
+	if err != nil {
+		return nil, 0, stickyGetFailed(ctx, key, err)
+	}
+	if ok {
 		atr, id, err := pool.M.GetByInstallation(ctx, owner, cachedID)
 		if err == nil {
 			return atr, id, nil
@@ -470,10 +536,155 @@ func (s *sts) getExchangeInstall(ctx context.Context, pool *ghinstall.OrgPool, o
 }
 
 // putSticky persists a sticky mapping, warning instead of failing on error.
+// The exchange already has its installation, so failing it would not help;
+// the next exchange for key finds no mapping and picks again.
 func (s *sts) putSticky(ctx context.Context, key string, id int64, scope, identity, subject string) {
 	if err := s.sticky.Put(ctx, key, id, scope, identity, subject); err != nil {
+		stickyStoreErrorsTotal.WithLabelValues("put").Inc()
 		clog.FromContext(ctx).Warnf("stickystore: Put failed for key %s: %v", key, err)
 	}
+}
+
+// isRefusedMint reports whether GitHub refused the installation token because
+// the installation cannot see a repository the token is for. A repository that
+// does not exist gets the same answer. Other 422s (a permission the App lacks)
+// do not count, and neither does a rate limit.
+//
+// The message is the only thing that tells these 422s apart, so the body is
+// read here and put back for the caller's own error handling.
+func isRefusedMint(err error) bool {
+	var herr *ghinstallation.HTTPError
+	if !errors.As(err, &herr) || herr.Response == nil || herr.Response.Body == nil ||
+		herr.Response.StatusCode != http.StatusUnprocessableEntity || isMintRateLimit(herr.Response) {
+		return false
+	}
+	body, _ := io.ReadAll(io.LimitReader(herr.Response.Body, 4096))
+	_ = herr.Response.Body.Close()
+	herr.Response.Body = io.NopCloser(bytes.NewReader(body))
+	return bytes.Contains(body, []byte("not accessible")) && !isSecondaryLimitBody(body)
+}
+
+// isTransientMint reports whether a failed mint might succeed on retry: no
+// response, a 5xx, or a rate limit. Any other 4xx is specific to that
+// installation (suspended, a permission its App lacks).
+func isTransientMint(err error) bool {
+	var herr *ghinstallation.HTTPError
+	if !errors.As(err, &herr) || herr.Response == nil {
+		return true
+	}
+	resp := herr.Response
+	if resp.StatusCode >= 500 || isMintRateLimit(resp) {
+		return true
+	}
+	if resp.Body == nil {
+		return false
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return isSecondaryLimitBody(body)
+}
+
+// closeMintBody closes the response body of a failed mint, which
+// ghinstallation leaves open on non-2xx responses.
+func closeMintBody(err error) {
+	var herr *ghinstallation.HTTPError
+	if errors.As(err, &herr) && herr.Response != nil && herr.Response.Body != nil {
+		_ = herr.Response.Body.Close()
+	}
+}
+
+// repointMisses remembers route keys for which no installation could mint the
+// token, so a caller retrying in a loop does not repeat the walk each time.
+var repointMisses = expirablelru.NewLRU[string, struct{}](4096, nil, time.Minute)
+
+// repointSticky handles a checks:write exchange whose sticky installation was
+// refused a token: left alone, the mapping sends every later exchange for the
+// key into the same refusal. It mints on the pool's other installations and
+// moves the mapping to the first that succeeds. The walk is not capped, since
+// a cap would leave an installation late in a large pool out of reach; a walk
+// in which no installation minted is not repeated for a minute instead. An
+// installation that fails for good is passed over; one a retry might mint on
+// ends the walk.
+//
+// The mapping is not dropped for a fresh pick instead, because the pick can
+// return the refused installation again: it has quota data from its other
+// requests, and the round-robin counter advances by a fixed step per exchange.
+// When no installation mints, the refusal is not specific to one (a
+// repository that does not exist), and the mapping stays.
+//
+// Pinned policies are left out: their checks:write pick is a hash of the
+// route key, with or without a mapping.
+func (s *sts) repointSticky(ctx context.Context, scope, identity, subject string, tp *TrustPolicy, refused int64, mint func(*ghinstallation.AppsTransport, int64) (string, error)) (int64, string, bool) {
+	if s.sticky == nil || !hasChecksWrite(tp.Permissions) || tp.App != "" || tp.appPattern != nil {
+		return 0, "", false
+	}
+	owner := path.Dir(scope)
+	if owner == "." {
+		owner = path.Base(scope)
+	}
+	pool, err := s.router.GetPool(owner)
+	if err != nil {
+		return 0, "", false
+	}
+	key := routekey.Key(scope, identity, subject)
+	if _, ok := repointMisses.Get(key); ok {
+		return 0, "", false
+	}
+	// A mapping another exchange has moved in the meantime is left alone.
+	if id, ok, err := s.sticky.Get(ctx, key); err != nil {
+		stickyStoreErrorsTotal.WithLabelValues("get").Inc()
+		clog.FromContext(ctx).Warnf("stickystore: Get failed for key %s: %v", key, err)
+		return 0, "", false
+	} else if ok && id != refused {
+		return 0, "", false
+	}
+
+	// A partial list is still worth trying.
+	installs, enumErr := pool.M.GetAll(ctx, owner)
+	if enumErr != nil {
+		clog.FromContext(ctx).Warnf("enumerating installations for %s failed: %v", owner, enumErr)
+	}
+	// A fixed order, so concurrent exchanges for the key settle on the same
+	// installation. installs is not sorted in place: it may be a cache entry.
+	installs = slices.SortedFunc(slices.Values(installs), func(a, b ghinstall.Installation) int {
+		return cmp.Or(cmp.Compare(a.AppID, b.AppID), cmp.Compare(a.ID, b.ID))
+	})
+	for _, in := range installs {
+		if in.ID == refused {
+			continue
+		}
+		token, err := mint(in.Transport, in.ID)
+		if err != nil {
+			transient := isTransientMint(err)
+			closeMintBody(err)
+			if transient {
+				// A retry might mint here. Moving past it would send the
+				// key to an App a retry might not choose.
+				clog.FromContext(ctx).Warnf("stickystore: minting on installation %d failed, keeping key %s: %v", in.ID, key, err)
+				return 0, "", false
+			}
+			clog.FromContext(ctx).Infof("installation %d could not mint a token either (refused: %d): %v", in.ID, refused, err)
+			continue
+		}
+		clog.FromContext(ctx).Infof("stickystore: installation %d was refused a token, moving key %s to installation %d", refused, key, in.ID)
+		s.putSticky(ctx, key, in.ID, scope, identity, subject)
+		return in.ID, token, true
+	}
+	// Only a complete list in which no installation could mint is conclusive.
+	if enumErr == nil {
+		repointMisses.Add(key, struct{}{})
+	}
+	return 0, "", false
+}
+
+// stickyGetFailed reports a sticky store read error on a checks:write
+// exchange. The exchange fails with Unavailable so the caller retries: any
+// installation picked without the mapping may belong to a different App than
+// the one that owns the caller's check runs, and persisting that pick would
+// move the key to it for good.
+func stickyGetFailed(ctx context.Context, key string, err error) error {
+	stickyStoreErrorsTotal.WithLabelValues("get").Inc()
+	clog.FromContext(ctx).Warnf("stickystore: Get failed for key %s: %v", key, err)
+	return status.Error(codes.Unavailable, "sticky routing store unavailable, retry the exchange")
 }
 
 // eligibleApps resolves the policy's app pin to configured app IDs in the
@@ -510,6 +721,9 @@ func (s *sts) eligibleApps(pool *ghinstall.OrgPool, owner string, tp *TrustPolic
 		return eligible, nil
 	case len(s.apps.IDs) > 1:
 		return nil, status.Errorf(codes.FailedPrecondition, "trust policy must set app or app_pattern when more than one app is configured")
+	}
+	if s.requireAppPin {
+		return nil, status.Error(codes.FailedPrecondition, "trust policy must pin an app (app or app_pattern)")
 	}
 	return nil, nil
 }
@@ -554,7 +768,11 @@ func (s *sts) getPinnedInstall(ctx context.Context, pool *ghinstall.OrgPool, own
 	key := routekey.Key(scope, identity, subject)
 	sticky := s.sticky != nil && checksWrite
 	if sticky {
-		if cachedID, ok, err := s.sticky.Get(ctx, key); err == nil && ok {
+		cachedID, ok, err := s.sticky.Get(ctx, key)
+		if err != nil {
+			return nil, 0, stickyGetFailed(ctx, key, err)
+		}
+		if ok {
 			inst, present, eligibleOK := locate(insts, eligible, cachedID)
 			if eligibleOK {
 				return inst.Transport, inst.ID, nil
@@ -876,7 +1094,7 @@ func (s *sts) lookupInstallAndTrustPolicy(ctx context.Context, scope, identity, 
 	// policy read for it names its own repositories. Applied after parsing so
 	// a policy's repository_ids replace this default instead of colliding
 	// with it in Compile.
-	if scopedToRepo && len(otp.Repositories) == 0 && len(otp.RepositoryIDs) == 0 {
+	if scopedToRepo && !otp.CallerRepository && len(otp.Repositories) == 0 && len(otp.RepositoryIDs) == 0 {
 		otp.Repositories = []string{repo}
 	}
 
@@ -893,27 +1111,250 @@ func (s *sts) lookupInstallAndTrustPolicy(ctx context.Context, scope, identity, 
 	return atr, id, otp, decision, nil
 }
 
-// lookupTrustPolicyWithRetry fetches the trust policy. Without a dedicated
-// reader, a rate-limited attempt can retry through other installations.
+// lookupTrustPolicyWithRetry reads through the dedicated reader when configured.
+// Otherwise it can retry with other installations after a rate limit or an
+// unreadable policy repository.
 func (s *sts) lookupTrustPolicyWithRetry(ctx context.Context, pool *ghinstall.OrgPool, atr *ghinstallation.AppsTransport, id int64, owner, scope, identity string, tpKey cacheTrustPolicyKey, tp trustPolicy) (*ghinstallation.AppsTransport, int64, error) {
-	err := s.lookupTrustPolicy(ctx, atr, id, tpKey, tp)
-	if !isRateLimit(err) || pool.AppCount <= 1 || s.policyReaderAppID != 0 {
+	if s.policyReaderAppID != 0 {
+		return atr, id, s.lookupTrustPolicy(ctx, atr, id, tpKey, tp)
+	}
+
+	known := unreadablePolicyRepos.Get(policyRepoKey{owner: tpKey.owner, repo: tpKey.repo})
+	if known.all {
+		clog.InfoContextf(ctx, "no installation could read %s/%s recently", tpKey.owner, tpKey.repo)
+		return atr, id, &policyRepoUnreadableError{identity: tpKey.identity}
+	}
+
+	tried := maps.Clone(known.installs)
+	if tried == nil {
+		tried = map[int64]bool{}
+	}
+	// An installation known not to see the repository is not asked again,
+	// unless the policy is cached and the read costs no mint.
+	var err error = &policyRepoUnreadableError{identity: tpKey.identity}
+	read := false
+	if _, cached := trustPolicies.Get(tpKey); cached || !tried[id] {
+		err = s.lookupTrustPolicy(ctx, atr, id, tpKey, tp)
+		read = true
+	}
+	tried[id] = true
+	if pool.AppCount <= 1 {
 		return atr, id, err
 	}
 
-	retries := min(maxRetry, pool.AppCount-1)
-	for i := range retries {
-		clog.InfoContextf(ctx, "policy read rate-limited, trying next app (%d/%d)", i+1, retries)
-		rAtr, rId, rErr := pool.M.Get(ctx, owner, scope, identity)
-		if rErr != nil {
+	if isRateLimit(err) {
+		// A quota-based pick can hand back an App already tried: a secondary
+		// limit leaves its remaining quota high. Reading it again would only
+		// spend another mint on a limited App, so the next untried
+		// installation is read instead. GetAll serves from the installation
+		// cache, and is called at most once per request.
+		var installs []ghinstall.Installation
+		enumerated := false
+		nextUntried := func() (*ghinstallation.AppsTransport, int64, bool) {
+			if !enumerated {
+				enumerated = true
+				var enumErr error
+				if installs, enumErr = pool.M.GetAll(ctx, owner); enumErr != nil {
+					clog.WarnContextf(ctx, "enumerating installations for %s failed: %v", owner, enumErr)
+				}
+			}
+			for _, in := range installs {
+				if !tried[in.ID] {
+					return in.Transport, in.ID, true
+				}
+			}
+			return nil, 0, false
+		}
+
+		retries := min(maxRetry, pool.AppCount-1)
+		for i := range retries {
+			clog.InfoContextf(ctx, "policy read rate-limited, trying next app (%d/%d)", i+1, retries)
+			rAtr, rId, rErr := pool.M.Get(ctx, owner, scope, identity)
+			if rErr != nil {
+				continue
+			}
+			if tried[rId] {
+				var ok bool
+				if rAtr, rId, ok = nextUntried(); !ok {
+					break
+				}
+			}
+			tried[rId] = true
+			err = s.lookupTrustPolicy(ctx, rAtr, rId, tpKey, tp)
+			if !isRateLimit(err) {
+				atr, id, read = rAtr, rId, true
+				break
+			}
+		}
+	}
+
+	if isPolicyRepoUnreadable(err) {
+		// Only a refusal just received is recorded: re-adding a skipped
+		// installation would push the entry's expiry out on every request.
+		if read {
+			unreadablePolicyRepos.Record(policyRepoKey{owner: tpKey.owner, repo: tpKey.repo}, id)
+		}
+		return s.lookupTrustPolicyOnUntried(ctx, pool, owner, tpKey, tp, tried, atr, id, err)
+	}
+	return atr, id, err
+}
+
+// lookupTrustPolicyOnUntried reads the trust policy with each installation of
+// the pool not yet in tried, until one can see the policy repository. An App
+// installed on selected repositories only cannot, while another App of the
+// same pool usually can.
+//
+// It enumerates with GetAll rather than rotating through pool.M.Get:
+// pickByQuota is argmax(remaining) with no rotation, and an installation that
+// cannot read the repository keeps the most headroom exactly because every
+// read on it fails, so Get would keep returning it.
+//
+// GitHub answers a repository that does not exist with the same 422, so any
+// caller can make this walk run by naming one. It is capped at maxRetry reads,
+// as rate-limit rotation is. Each installation's 422 is remembered in
+// unreadablePolicyRepos, so the next request for the repository goes on with
+// the installations not yet asked, and once every installation has answered,
+// the repository is answered without a mint.
+func (s *sts) lookupTrustPolicyOnUntried(ctx context.Context, pool *ghinstall.OrgPool, owner string, tpKey cacheTrustPolicyKey, tp trustPolicy, tried map[int64]bool, atr *ghinstallation.AppsTransport, id int64, err error) (*ghinstallation.AppsTransport, int64, error) {
+	repoKey := policyRepoKey{owner: tpKey.owner, repo: tpKey.repo}
+
+	// A partial list is still worth trying; err stays the answer if it runs out.
+	installs, enumErr := pool.M.GetAll(ctx, owner)
+	if enumErr != nil {
+		clog.WarnContextf(ctx, "enumerating installations for %s failed: %v", owner, enumErr)
+	}
+	reads := 0
+	for _, in := range installs {
+		if tried[in.ID] {
 			continue
 		}
-		err = s.lookupTrustPolicy(ctx, rAtr, rId, tpKey, tp)
-		if !isRateLimit(err) {
-			return rAtr, rId, err
+		if reads == maxRetry {
+			break
+		}
+		reads++
+		tried[in.ID] = true
+		clog.InfoContextf(ctx, "installation %d cannot read %s/%s, trying installation %d", id, tpKey.owner, tpKey.repo, in.ID)
+		rerr := s.lookupTrustPolicy(ctx, in.Transport, in.ID, tpKey, tp)
+		if !isPolicyRepoUnreadable(rerr) {
+			return in.Transport, in.ID, rerr
+		}
+		unreadablePolicyRepos.Record(repoKey, in.ID)
+	}
+
+	clog.WarnContextf(ctx, "no installation could read %s/%s for trust policy %q", tpKey.owner, tpKey.repo, tpKey.identity)
+	// Agreement needs a complete list in which every installation answered,
+	// over this and earlier requests, not one that ran out of reads.
+	if enumErr == nil && len(installs) > 0 {
+		known := unreadablePolicyRepos.Get(repoKey)
+		agreed := true
+		for _, in := range installs {
+			agreed = agreed && known.installs[in.ID]
+		}
+		if agreed {
+			unreadablePolicyRepos.Settle(repoKey)
 		}
 	}
 	return atr, id, err
+}
+
+// policyRepoKey identifies a policy repository regardless of identity, so a
+// caller cannot step around unreadablePolicyRepos by varying the identity.
+type policyRepoKey struct {
+	owner string
+	repo  string
+}
+
+// unreadableRepo is what the pool knows about a policy repository it could
+// not read: the installations GitHub refused a token for, and whether that is
+// every installation of the pool.
+type unreadableRepo struct {
+	installs map[int64]bool
+	all      bool
+}
+
+// unreadableRepos remembers, per policy repository, which installations could
+// not see it. Entries live a minute past the last refusal, so a repository that
+// is created, or added to an installation's selection, is picked up quickly.
+// The LRU is behind a mutex because an entry is read, extended and written
+// back; the LRU's own lock covers only one of those.
+type unreadableRepos struct {
+	mu  sync.Mutex
+	lru *expirablelru.LRU[policyRepoKey, unreadableRepo]
+}
+
+var unreadablePolicyRepos = &unreadableRepos{
+	lru: expirablelru.NewLRU[policyRepoKey, unreadableRepo](200, nil, time.Minute),
+}
+
+// Get returns a copy of what is known about key; the zero value when nothing is.
+func (r *unreadableRepos) Get(key policyRepoKey) unreadableRepo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	known, _ := r.lru.Get(key)
+	return unreadableRepo{installs: maps.Clone(known.installs), all: known.all}
+}
+
+// Record remembers that installation install could not see key's repository.
+func (r *unreadableRepos) Record(key policyRepoKey, install int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	known, _ := r.lru.Get(key)
+	installs := maps.Clone(known.installs)
+	if installs == nil {
+		installs = map[int64]bool{}
+	}
+	installs[install] = true
+	r.lru.Add(key, unreadableRepo{installs: installs, all: known.all})
+}
+
+// Settle marks key's repository as unreadable by every installation.
+func (r *unreadableRepos) Settle(key policyRepoKey) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	known, _ := r.lru.Get(key)
+	r.lru.Add(key, unreadableRepo{installs: known.installs, all: true})
+}
+
+// Remove forgets key's repository.
+func (r *unreadableRepos) Remove(key policyRepoKey) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lru.Remove(key)
+}
+
+// policyRepoUnreadableError reports that GitHub refused to mint the
+// contents:read token for the policy repository with a 422 that is not a rate
+// limit: the installation cannot see that repository, or it does not exist. It
+// describes the installation, not the policy, so it seeds no policy cache, and
+// the pool may still read the policy through another App.
+//
+// Callers get the same NotFound as for a missing policy: anything else would
+// tell them whether a private repository exists. The cause goes to the log.
+type policyRepoUnreadableError struct {
+	identity string
+}
+
+func (e *policyRepoUnreadableError) Error() string {
+	return e.GRPCStatus().Message()
+}
+
+func (e *policyRepoUnreadableError) GRPCStatus() *status.Status {
+	return status.Newf(codes.NotFound, "unable to find trust policy for %q", e.identity)
+}
+
+func isPolicyRepoUnreadable(err error) bool {
+	var e *policyRepoUnreadableError
+	return errors.As(err, &e)
+}
+
+// isUnreadableRepoMint reports a policy-read mint that GitHub refused because
+// the installation cannot see the repository. GitHub also answers an over-used
+// token endpoint with 422; the rate-limit headers tell the two apart.
+func isUnreadableRepoMint(err error) bool {
+	var mintErr *ghinstallation.HTTPError
+	return errors.As(err, &mintErr) && mintErr.Response != nil &&
+		mintErr.Response.StatusCode == http.StatusUnprocessableEntity &&
+		!isMintRateLimit(mintErr.Response)
 }
 
 // isRateLimit reports whether err is a gRPC ResourceExhausted error,
@@ -973,6 +1414,18 @@ func isForbidden(err error) bool {
 	var errResp *github.ErrorResponse
 	return errors.As(err, &errResp) && errResp.Response != nil &&
 		errResp.Response.StatusCode == http.StatusForbidden
+}
+
+// isRateLimitedMint recognizes a rate limit from the token endpoint: a 429, a
+// Retry-After or exhausted-quota header on any status, or a secondary-limit
+// body on a 403. These surface as *ghinstallation.HTTPError, which
+// isProvenRateLimit cannot see. classifyMintError reads a bounded body and
+// closes it; isForbiddenMint, which runs after this, needs no body for the
+// verdicts left once a secondary-limit body has been ruled out here.
+func isRateLimitedMint(ctx context.Context, owner string, err error) bool {
+	var mintErr *ghinstallation.HTTPError
+	return errors.As(err, &mintErr) && mintErr.Response != nil &&
+		classifyMintError(ctx, owner, err).kind == fetchRateLimited
 }
 
 // isForbiddenMint recognizes permission denials from the token endpoint, where
@@ -1059,8 +1512,9 @@ type policyReadResult struct {
 // leave when its own request context is canceled. The flight is keyed exactly
 // like the caches, so no two concurrent readers can write the same entry.
 //
-// A rate limit belongs to the installation that hit it. A waiter that picked
-// a different installation does not report it as its own, because
+// A rate limit, like a policy repository the installation cannot see, belongs
+// to the installation that hit it. A waiter that picked a different
+// installation does not report it as its own, because
 // lookupTrustPolicyWithRetry would count it against the waiter's rotation
 // budget and could exhaust it without ever reading the waiter's healthy
 // installation. The waiter re-reads on its own installation instead, a
@@ -1081,8 +1535,8 @@ func (s *sts) fetchTrustPolicyRawAfterCacheMiss(ctx context.Context, base *ghins
 				return res.Val.(policyReadResult).raw, nil
 			}
 			leader, ok := res.Val.(policyReadResult)
-			if ok && isRateLimit(res.Err) && leader.install != install && rejoins < maxInheritedRateLimitRejoins {
-				clog.InfoContextf(ctx, "policy read for %q inherited a rate limit from installation %d, re-reading with installation %d", tpKey.identity, leader.install, install)
+			if ok && (isRateLimit(res.Err) || isPolicyRepoUnreadable(res.Err)) && leader.install != install && rejoins < maxInheritedRateLimitRejoins {
+				clog.InfoContextf(ctx, "policy read for %q inherited %v from installation %d, re-reading with installation %d", tpKey.identity, status.Code(res.Err), leader.install, install)
 				continue
 			}
 			return "", res.Err
@@ -1149,19 +1603,37 @@ func (s *sts) fetchTrustPolicyRawUncached(ctx context.Context, base *ghinstallat
 	// and surface an unresolved transient failure as Unavailable. Three classes
 	// stop immediately instead: a proven rate limit (the rotation layer handles
 	// it), a permission-denied 403 (no app can resolve it), and a 404 (the
-	// genuine "no policy" answer that seeds the negative cache).
-	op := func() (string, error) {
+	// genuine "no policy" answer that seeds the negative cache). A 404 is first
+	// re-read twice, as GitHub can briefly 404 on a newly minted token (see
+	// notFoundRereadDelays).
+	read := func() (*github.RepositoryContent, error) {
 		// GetContents would mint through this same transport. Acquire explicitly
 		// so revocation knows which token to use even if the read times out.
+		// The transport caches the token, so retries reuse it rather than
+		// minting another.
 		tok, err := atr.Token(ctx)
-		var file *github.RepositoryContent
-		if err == nil {
-			mintedToken = tok
-			file, _, _, err = client.Repositories.GetContents(ctx,
-				tpKey.owner, tpKey.repo,
-				path.Join(s.policyDirectory(), tpKey.identity+".sts.yaml"),
-				&github.RepositoryContentGetOptions{},
-			)
+		if err != nil {
+			return nil, err
+		}
+		mintedToken = tok
+		file, _, _, err := client.Repositories.GetContents(ctx,
+			tpKey.owner, tpKey.repo,
+			path.Join(s.policyDirectory(), tpKey.identity+".sts.yaml"),
+			&github.RepositoryContentGetOptions{},
+		)
+		return file, err
+	}
+	// sawNotFound records that GitHub answered 404 earlier in this fetch. It
+	// limits the re-reads to one round per fetch (if a re-read fails
+	// transiently and the backoff below retries op, a 404 then is not given
+	// another ~4s), and it stops a later rate limit in the same fetch from
+	// treating the policy as merely unreachable (see the rate-limit branch).
+	sawNotFound := false
+	op := func() (string, error) {
+		file, err := read()
+		if isContentsNotFound(err) && !sawNotFound {
+			sawNotFound = true
+			file, err = rereadNotFound(ctx, tpKey, read)
 		}
 		if err == nil {
 			if file == nil {
@@ -1195,8 +1667,21 @@ func (s *sts) fetchTrustPolicyRawUncached(ctx context.Context, base *ghinstallat
 		}
 		// Rate limits FIRST, and only PROVEN ones: a typed rate-limit error or a
 		// 429. A bare 403 is handled below as permission-denied, not here, so it
-		// no longer masquerades as a rate limit (see isProvenRateLimit).
-		if isProvenRateLimit(err) {
+		// no longer masquerades as a rate limit (see isProvenRateLimit). A mint
+		// that GitHub rate-limited never reaches go-github's types, so it is
+		// checked separately (#1890).
+		if isProvenRateLimit(err) || isRateLimitedMint(ctx, tpKey.owner, err) {
+			if sawNotFound {
+				// GitHub answered 404 earlier in this fetch and the re-reads
+				// couldn't show otherwise, so treat that 404 as final, as a 404
+				// that persists would be. Serving a stale copy here would serve
+				// a policy GitHub just reported gone, and ResourceExhausted
+				// would rotate apps to repeat the 404 and its re-reads.
+				// rereadNotFound already dropped the stale copy.
+				clog.InfoContextf(ctx, "rate-limited after a 404 for %s; treating the 404 as final", tpKey)
+				trustPolicies.Add(tpKey, negativeCacheConst)
+				return "", backoff.Permanent(status.Errorf(codes.NotFound, "unable to find trust policy for %q", tpKey.identity))
+			}
 			if stale, ok := staleTrustPolicies.Get(tpKey); ok {
 				clog.InfoContextf(ctx, "rate-limited, serving stale cached trust policy for %s", tpKey)
 				// Seed the primary cache so further exchanges during the
@@ -1220,10 +1705,15 @@ func (s *sts) fetchTrustPolicyRawUncached(ctx context.Context, base *ghinstallat
 			forbiddenPolicies.Add(tpKey, struct{}{})
 			return "", backoff.Permanent(forbiddenStatus(tpKey.owner))
 		}
-		var ghErr *github.ErrorResponse
-		if errors.As(err, &ghErr) && ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusNotFound {
+		if isUnreadableRepoMint(err) {
+			clog.WarnContextf(ctx, "installation %d cannot read %s/%s (422): %v", install, tpKey.owner, tpKey.repo, err)
+			return "", backoff.Permanent(&policyRepoUnreadableError{identity: tpKey.identity})
+		}
+		if isContentsNotFound(err) {
 			// The policy is definitively gone: drop the stale copy so a later
-			// proven rate limit cannot serve a deleted policy.
+			// proven rate limit cannot serve a deleted policy. A 404 reaches
+			// here once rereadNotFound found nothing, or on a later attempt in
+			// the same fetch, after the one round of re-reads was used up.
 			staleTrustPolicies.Remove(tpKey)
 			trustPolicies.Add(tpKey, negativeCacheConst)
 			return "", backoff.Permanent(status.Errorf(codes.NotFound, "unable to find trust policy for %q", tpKey.identity))
@@ -1231,7 +1721,8 @@ func (s *sts) fetchTrustPolicyRawUncached(ctx context.Context, base *ghinstallat
 		// A terminal token-mint 404 means the installation's access is
 		// gone or revoked. Drop the stale copy for the same reason as the 403
 		// branch above; the error stays NotFound as before. A rate-limited
-		// mint is not terminal, so it keeps the stale copy.
+		// mint never gets here: the rate-limit branch above serves the stale
+		// copy or returns ResourceExhausted.
 		var mintErr *ghinstallation.HTTPError
 		if errors.As(err, &mintErr) && mintErr.Response != nil && !isMintRateLimit(mintErr.Response) &&
 			mintErr.Response.StatusCode == http.StatusNotFound {
@@ -1274,6 +1765,64 @@ func (s *sts) fetchTrustPolicyRawUncached(ctx context.Context, base *ghinstallat
 	return raw, nil
 }
 
+// isContentsNotFound reports whether err is GitHub answering 404 to a contents
+// read. A token-mint 404 is a *ghinstallation.HTTPError and does not match.
+func isContentsNotFound(err error) bool {
+	var ghErr *github.ErrorResponse
+	return errors.As(err, &ghErr) && ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusNotFound
+}
+
+// rereadNotFound re-reads a trust policy after a 404, waiting
+// notFoundRereadDelays between tries. It returns the first result that is not
+// a contents 404, or the last 404. The caller classifies whatever comes back
+// exactly as it would a first read, so a 404 that persists still seeds the
+// negative cache.
+//
+// It drops the stale copy before re-reading, as a first 404 always has
+// (#1847): whatever the re-reads end in (a rate limit, a transient error, the
+// read's deadline), nothing may serve a policy GitHub has just reported gone.
+// A re-read that finds the policy adds it back through the caller's normal
+// success path.
+func rereadNotFound(ctx context.Context, tpKey cacheTrustPolicyKey, read func() (*github.RepositoryContent, error)) (*github.RepositoryContent, error) {
+	// Peek, unlike Contains, ignores an entry that has expired but not yet
+	// been swept, so known means "read within the last hour".
+	_, wasKnown := staleTrustPolicies.Peek(tpKey)
+	staleTrustPolicies.Remove(tpKey)
+	known := strconv.FormatBool(wasKnown)
+	clog.InfoContextf(ctx, "GitHub returned 404 for trust policy %s (read within the last hour: %s); re-reading", tpKey, known)
+	var err error
+	for i, delay := range notFoundRereadDelays {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			notFoundRereadTotal.WithLabelValues("error", known).Inc()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		var file *github.RepositoryContent
+		file, err = read()
+		if err == nil && file == nil {
+			// The path is now a directory. The caller reports that as
+			// NotFound, so don't count it as a recovery.
+			notFoundRereadTotal.WithLabelValues("not_found", known).Inc()
+			return nil, nil
+		}
+		if err == nil {
+			clog.WarnContextf(ctx, "trust policy %s found on re-read %d after GitHub returned 404 (read within the last hour: %s)", tpKey, i+1, known)
+			notFoundRereadTotal.WithLabelValues("recovered", known).Inc()
+			return file, nil
+		}
+		if !isContentsNotFound(err) {
+			notFoundRereadTotal.WithLabelValues("error", known).Inc()
+			return nil, err
+		}
+	}
+	clog.InfoContextf(ctx, "trust policy %s still not found after %d re-reads", tpKey, len(notFoundRereadDelays))
+	notFoundRereadTotal.WithLabelValues("not_found", known).Inc()
+	return nil, err
+}
+
 // isTransient reports whether err is a retriable, non-rate-limit failure from a
 // trust policy fetch: a 5xx GitHub response, or a transport / token-creation
 // error with no HTTP response at all. Context cancellation and deadline end the
@@ -1291,10 +1840,13 @@ func isTransient(err error) bool {
 	}
 	// Installation-token creation surfaces as *ghinstallation.HTTPError, not a
 	// go-github error. A permanent 401/404 (bad key, app not installed) must not
-	// be retried; only a 5xx mint failure is transient.
+	// be retried; a 5xx mint failure is transient. So is a mint that got no
+	// response at all: ghinstallation still returns an *HTTPError then, with a
+	// nil Response and the cause (DNS, TLS, dial, a reset connection, or a
+	// failed JWT signature) as RootCause (#1867).
 	var httpErr *ghinstallation.HTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.Response != nil && httpErr.Response.StatusCode >= 500
+		return httpErr.Response == nil || httpErr.Response.StatusCode >= 500
 	}
 	// No HTTP response at all: transport, DNS, or TLS.
 	return true

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	pboidc "chainguard.dev/sdk/proto/platform/oidc/v1"
+	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v88/github"
 	"github.com/octo-sts/app/pkg/ghinstall"
 	"google.golang.org/grpc/codes"
@@ -145,6 +146,53 @@ func TestPolicyReaderApp(t *testing.T) {
 			}
 			if got := exchangeMints.Load(); got != wantExchangeMints {
 				t.Errorf("exchange token mints = %d, want %d", got, wantExchangeMints)
+			}
+		})
+	}
+}
+
+func TestPolicyReaderDoesNotRetryMintThroughPool(t *testing.T) {
+	previous := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: auditRevokeTransport{}}
+	t.Cleanup(func() { http.DefaultClient = previous })
+
+	const readerAppID = 5657072
+	for _, tc := range []struct {
+		name   string
+		reader func(*testing.T, *atomic.Int32) *ghinstallation.AppsTransport
+		want   codes.Code
+	}{
+		{name: "unreadable repository", reader: newUnreadableRepoTransport, want: codes.NotFound},
+		{
+			name: "rate limited",
+			reader: func(t *testing.T, mints *atomic.Int32) *ghinstallation.AppsTransport {
+				return newRateLimitedMintTransport(t, mints, http.StatusForbidden, map[string]string{"Retry-After": "60"}, "")
+			},
+			want: codes.ResourceExhausted,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := unreadableKey(t, "dedicated-reader-"+strings.ReplaceAll(tc.name, " ", "-"))
+			key.readerAppID = readerAppID
+			t.Cleanup(func() {
+				trustPolicies.Remove(key)
+				staleTrustPolicies.Remove(key)
+				forbiddenPolicies.Remove(key)
+			})
+
+			var mints atomic.Int32
+			reader := tc.reader(t, &mints)
+			pool := &ghinstall.OrgPool{
+				M:        &sequentialInstallMgr{transports: []*ghinstallation.AppsTransport{reader, newReadablePolicyTransport(t)}},
+				AppCount: 2,
+			}
+			s := &sts{policyReaderAppID: readerAppID}
+			_, id, err := s.lookupTrustPolicyWithRetry(t.Context(), pool, reader, 1234, key.owner, key.owner+"/"+key.repo, key.identity, key, &TrustPolicy{})
+			if id != 1234 || status.Code(err) != tc.want {
+				t.Fatalf("lookupTrustPolicyWithRetry = installation %d, %v; want installation 1234, %s", id, err, tc.want)
+			}
+			if got := mints.Load(); got != 1 {
+				t.Errorf("reader token mints = %d, want 1", got)
 			}
 		})
 	}

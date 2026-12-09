@@ -153,9 +153,10 @@ func TestFetchTrustPolicyRawRecoversAfterTransient(t *testing.T) {
 	}
 }
 
-// TestFetchTrustPolicyRawNotFoundNotRetried keeps the 404 path fast and
-// negative-cached: a real 404 must not be retried as if it were transient.
-func TestFetchTrustPolicyRawNotFoundNotRetried(t *testing.T) {
+// TestFetchTrustPolicyRawNotFoundRereadThenCached keeps the 404 path bounded
+// and negative-cached: a real 404 gets only the notFoundRereadDelays re-reads,
+// not the transient backoff on top, and then seeds the negative cache.
+func TestFetchTrustPolicyRawNotFoundRereadThenCached(t *testing.T) {
 	key := freshTPKey(t, "missing")
 	gh, counter := newFakeGitHubContents("", http.StatusNotFound)
 	atr := newAppsTransport(t, gh)
@@ -165,8 +166,8 @@ func TestFetchTrustPolicyRawNotFoundNotRetried(t *testing.T) {
 	if got := status.Code(err); got != codes.NotFound {
 		t.Fatalf("code = %v, want NotFound; err = %v", got, err)
 	}
-	if got := counter.Load(); got != 1 {
-		t.Errorf("contents calls = %d, want 1 (404 is not retried)", got)
+	if got, want := counter.Load(), int32(1+len(notFoundRereadDelays)); got != want {
+		t.Errorf("contents calls = %d, want %d (a read and its re-reads only)", got, want)
 	}
 	if cached, ok := trustPolicies.Get(key); !ok || cached != negativeCacheConst {
 		t.Error("404 did not seed the negative cache")
@@ -371,7 +372,8 @@ func TestFetchTrustPolicyRawContextDeadline(t *testing.T) {
 
 // TestFetchTrustPolicyRawTransientThenNotFound pins the subtle boundary where
 // backoff's try limit and a Permanent stop coincide on the final attempt: two
-// 5xx then a 404 must resolve to NotFound and seed the negative cache.
+// 5xx then a 404 must resolve to NotFound and seed the negative cache. The
+// 404 on the last attempt is still re-read first.
 func TestFetchTrustPolicyRawTransientThenNotFound(t *testing.T) {
 	key := freshTPKey(t, "eventually-404")
 	gh, counter := newFakeGitHubContents("",
@@ -383,8 +385,8 @@ func TestFetchTrustPolicyRawTransientThenNotFound(t *testing.T) {
 	if got := status.Code(err); got != codes.NotFound {
 		t.Fatalf("code = %v, want NotFound; err = %v", got, err)
 	}
-	if got := counter.Load(); got != int32(maxRetry) {
-		t.Errorf("contents calls = %d, want %d", got, maxRetry)
+	if got, want := counter.Load(), int32(maxRetry+len(notFoundRereadDelays)); got != want {
+		t.Errorf("contents calls = %d, want %d", got, want)
 	}
 	if cached, ok := trustPolicies.Get(key); !ok || cached != negativeCacheConst {
 		t.Error("final 404 did not seed the negative cache")
@@ -414,12 +416,56 @@ func TestIsTransient(t *testing.T) {
 		{"token-mint 500", &ghinstallation.HTTPError{Response: &http.Response{StatusCode: http.StatusBadGateway}}, true},
 		{"token-mint 401", &ghinstallation.HTTPError{Response: &http.Response{StatusCode: http.StatusUnauthorized}}, false},
 		{"token-mint 404", &ghinstallation.HTTPError{Response: &http.Response{StatusCode: http.StatusNotFound}}, false},
+		// #1867: a mint that got no response (DNS, TLS, dial, a reset
+		// connection, a failed JWT signature) is still an *HTTPError.
+		{"token-mint, no response", &ghinstallation.HTTPError{RootCause: errors.New("dial tcp: connection refused")}, true},
+		{"wrapped token-mint, no response", fmt.Errorf("mint: %w", &ghinstallation.HTTPError{RootCause: errors.New("could not sign jwt")}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isTransient(tc.err); got != tc.want {
 				t.Errorf("isTransient(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestFetchTrustPolicyRawMintWithoutResponse covers #1867: a token mint whose
+// connection fails before any response arrives must be retried like any
+// transient error and, if it never succeeds, reported as Unavailable, not as
+// a missing trust policy. Nothing is cached and the stale copy is kept, since
+// GitHub never answered.
+func TestFetchTrustPolicyRawMintWithoutResponse(t *testing.T) {
+	key := freshTPKey(t, "mint-no-response")
+	const policy = "issuer: https://example.com\nsubject: sub\n"
+	staleTrustPolicies.Add(key, policy)
+
+	base, contents := newFakeGitHubContents(policy, http.StatusOK)
+	var mints atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/installations/{appID}/access_tokens", func(http.ResponseWriter, *http.Request) {
+		mints.Add(1)
+		// Abort the connection without writing a response, as a reset or a
+		// dropped connection would.
+		panic(http.ErrAbortHandler)
+	})
+	mux.Handle("/", base.mux)
+
+	s := &sts{}
+	_, err := s.fetchTrustPolicyRaw(context.Background(), newAppsTransport(t, mux), 1234, key)
+	if got := status.Code(err); got != codes.Unavailable {
+		t.Fatalf("code = %v, want Unavailable; err = %v", got, err)
+	}
+	if got := mints.Load(); got != int32(maxRetry) {
+		t.Errorf("token mint attempts = %d, want %d (retried as transient)", got, maxRetry)
+	}
+	if got := contents.Load(); got != 0 {
+		t.Errorf("contents calls = %d, want 0 without a token", got)
+	}
+	if _, ok := trustPolicies.Get(key); ok {
+		t.Error("a mint with no response wrote to trustPolicies")
+	}
+	if got, ok := staleTrustPolicies.Get(key); !ok || got != policy {
+		t.Errorf("a mint with no response dropped the stale copy: got (%q, %v)", got, ok)
 	}
 }
 
@@ -499,7 +545,8 @@ func TestDeletedPolicyNotServedOnRateLimit(t *testing.T) {
 }
 
 // TestRateLimitedMintKeepsStalePolicy checks that a rate-limited token-mint 403
-// is not treated as revoked access: the stale copy must survive it.
+// is not treated as revoked access: the stale copy must survive it, and is
+// served for the rate-limit window (#1890).
 func TestRateLimitedMintKeepsStalePolicy(t *testing.T) {
 	key := freshTPKey(t, "mint-rate-limited")
 	const policy = "issuer: https://example.com\nsubject: sub\n"
@@ -514,8 +561,8 @@ func TestRateLimitedMintKeepsStalePolicy(t *testing.T) {
 	mux.Handle("/", base.mux)
 
 	s := &sts{}
-	if _, err := s.fetchTrustPolicyRaw(context.Background(), newAppsTransport(t, mux), 1234, key); err == nil {
-		t.Fatal("rate-limited mint unexpectedly succeeded")
+	if raw, err := s.fetchTrustPolicyRaw(context.Background(), newAppsTransport(t, mux), 1234, key); err != nil || raw != policy {
+		t.Fatalf("fetchTrustPolicyRaw = (%q, %v), want the stale copy", raw, err)
 	}
 	if got, ok := staleTrustPolicies.Get(key); !ok || got != policy {
 		t.Errorf("stale policy dropped on a rate-limited mint: got (%q, %v)", got, ok)

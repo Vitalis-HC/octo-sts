@@ -59,7 +59,9 @@ and token exchanges fail with a 403 and
 This diagnostic also covers token minting for trust policy reads and the final
 exchange token when the organization trusted-issuer lookup is cached. Trust
 policy permission denials are cached for up to one minute to avoid repeated
-requests. Responses carrying rate-limit markers keep their existing handling.
+requests. Responses carrying rate-limit markers are not permission denials: a
+rate-limited trust policy read serves the last known copy if there is one, and
+otherwise tries another App before returning a 429.
 
 These organizations should self-host octo-sts with their own GitHub App and a
 static egress IP, then add that IP to the allow list. The Terraform module in
@@ -195,6 +197,44 @@ policy: GitHub refuses the whole token request while any listed repository does
 not exist. Patterns on the repository name, such as `subject`, change on rename
 too, including immutable subjects, which keep the owner and repository names
 next to their IDs. Matching the `repository_id` claim, as above, avoids that.
+
+#### Scoping org-level policies to the caller's repository
+
+Set `caller_repository: true` to share an org-level policy across approved
+GitHub Actions callers while limiting each issued token to its caller's own
+repository. Octo STS takes the repository ID from the verified token's
+`repository_id` claim after checking the trust policy; no per-repository policy
+records are needed.
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/octo-sts/app/refs/heads/main/pkg/octosts/octosts.OrgTrustPolicy.json
+
+issuer: https://token.actions.githubusercontent.com
+subject_pattern: "repo:example-org/[A-Za-z0-9_-][^:]*:.*"
+claim_pattern:
+  repository_owner_id: "123456"
+  ref: "refs/heads/main"
+  job_workflow_ref: "example-org/automation/\\.github/workflows/release\\.yaml@refs/heads/main"
+permissions:
+  contents: write
+caller_repository: true
+```
+
+Keep this policy in the org's policy repository and request an org scope, such
+as `scope: example-org`. Use a trusted issuer and restrict the owner ID and
+approved workflow explicitly. The App must have access to both the policy
+repository and the caller repository. Exclude the policy repository and other
+privileged repositories from the caller pattern; the example excludes
+dot-prefixed repository names, including `.github`.
+
+`caller_repository` requires an exact `issuer` and a `repository_owner_id` claim
+pattern; it cannot be combined with `issuer_pattern`, `repositories`, or
+`repository_ids`. Configure the exact GitHub Actions issuer for your GitHub
+instance (including GHES or enterprise-scoped issuers). An exact issuer alone
+does not prove the claims came from GitHub: trusting another issuer permits it
+to supply arbitrary repository IDs. Missing or invalid repository IDs are
+denied. Use static `repository_ids` for policies that need cross-repository
+access, such as deployments.
 
 #### Autocomplete
 
@@ -458,6 +498,17 @@ The sticky store persists these `(scope, identity) -> installation` mappings so
 they survive process restarts and deploys. Without it, checks:write policies fall
 back to round-robin (non-sticky) routing which may break check-run updates.
 
+When the store is configured but a read fails, a checks:write exchange fails
+with `Unavailable` rather than picking an installation without the mapping, so
+callers retry instead of getting a token from a different App. A failed write
+only logs a warning, because the exchange already has its installation. Both are
+counted in `octosts_sticky_store_errors_total{op="get"|"put"}`.
+
+When GitHub refuses the mapped installation a token (422: it cannot see the
+repositories the token is for), the exchange tries the pool's other
+installations and moves the mapping to the first that mints. Policies with an
+`app` or `app_pattern` pin are not moved.
+
 **Firestore backend** (recommended for GCP deployments):
 
 | Variable | Default | Description |
@@ -603,8 +654,8 @@ names, and the org-mode requirement are enforced at `terraform plan` time.
 Routing semantics:
 
 - Selection precedence is: policy pin, then the sticky mapping (for
-  `checks: write`), then the installation that read the policy. Policies
-  without a pin behave exactly as before.
+  `checks: write`), then the pool picker. The exchange can reuse the policy
+  reader's installation when the pool picker also reads policies.
 - `app` selects one App from the target organization's pool. `app_pattern`
   selects apps in that pool whose names match the anchored regexp;
   exchanges then use the same
@@ -616,6 +667,13 @@ Routing semantics:
   an unknown name or ID, a pattern matching no configured app, or a pinned
   App not installed on the target org all reject the exchange. A newly
   installed App is picked up within about a minute.
+- In this fork, every policy must set `app` or `app_pattern` when more than one
+  App is configured. Set `OCTOSTS_REQUIRE_APP_PIN=true` to require pins in
+  single-App deployments as well. The exchange rejects missing pins with
+  `FailedPrecondition`.
+- With `OCTOSTS_POLICY_READER_APP_ID` set, only that App reads trust policies.
+  With the default pool picker, a policy read can retry through another App
+  after a rate limit or when an installation cannot see the policy repository.
 
 Notes:
 
