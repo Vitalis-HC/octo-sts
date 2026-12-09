@@ -114,3 +114,15 @@ variable "oidc_block_private_ips" {
   type        = bool
   default     = false
 }
+
+variable "require_app_pin" {
+  description = "Reject the exchange for a trust policy that sets neither app nor app_pattern (OCTOSTS_REQUIRE_APP_PIN), in every pool."
+  type        = bool
+  default     = false
+}
+
+variable "org_policy_only" {
+  description = "Reject the exchange for a scope that would read a per-repository trust policy, that is any repository other than ORG_POLICY_REPO (OCTOSTS_ORG_POLICY_ONLY)."
+  type        = bool
+  default     = false
+}

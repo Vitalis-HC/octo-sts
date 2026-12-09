@@ -2,9 +2,9 @@
 
 The release line `vitalis/main` starts at upstream commit
 270e72e2ac2b1f6830c3d15987697d37bd5d65c4 (upstream v0.14.2) and has since merged
-upstream release v0.14.3. It takes upstream releases, not upstream main. It was
-previously named `vitalis/v0.14.2`; images built under that name attest
-`refs/heads/vitalis/v0.14.2` as their source ref.
+upstream release v0.14.4. It tracks upstream releases and carries a backport
+of upstream main's #1919 (`OCTOSTS_ORG_POLICY_ONLY`). Images built under the
+previous branch name attest `refs/heads/vitalis/v0.14.2` as their source ref.
 Maintainers choose the default branch and protect the release line before use.
 
 With Go1.27.3 and ko0.19.1 on PATH, from a clean checkout, run:
@@ -44,3 +44,10 @@ uses that app for organization and repository trust-policy reads. Its
 installation needs Contents read access to each policy repository. With
 `APP_CONFIG_FILE`, the reader must belong to the policy owner's app pool.
 The trust policy still determines which apps may mint the exchange token.
+
+When more than one GitHub App is configured, each trust policy must set
+`app` or `app_pattern` to allow token exchange. A single-app deployment may
+use an unpinned trust policy.
+
+Set `OCTOSTS_ORG_POLICY_ONLY=true` to make the broker refuse repository-level
+`.github/chainguard` policies.
