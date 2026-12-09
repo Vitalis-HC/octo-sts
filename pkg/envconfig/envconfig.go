@@ -71,6 +71,7 @@ type EnvConfig struct {
 }
 
 type EnvConfigApp struct {
+	PolicyReaderAppID     *int64 `envconfig:"OCTOSTS_POLICY_READER_APP_ID"`
 	RequireTrustedIssuers bool   `envconfig:"OCTOSTS_REQUIRE_TRUSTED_ISSUERS" default:"false"`
 	RequireAuditDelivery  bool   `envconfig:"OCTOSTS_REQUIRE_AUDIT_DELIVERY" default:"false"`
 	Domain                string `envconfig:"STS_DOMAIN" required:"true"`
@@ -114,6 +115,9 @@ func AppConfig() (*EnvConfigApp, error) {
 		return nil, err
 	}
 
+	if cfg.PolicyReaderAppID != nil && *cfg.PolicyReaderAppID <= 0 {
+		return nil, errors.New("OCTOSTS_POLICY_READER_APP_ID must be positive")
+	}
 	if cfg.RequireAuditDelivery && cfg.EventingIngress == "" {
 		return nil, errors.New("OCTOSTS_REQUIRE_AUDIT_DELIVERY requires EVENT_INGRESS_URI")
 	}

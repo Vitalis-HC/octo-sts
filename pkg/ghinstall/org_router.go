@@ -26,6 +26,8 @@ type OrgPool struct {
 	// as "unknown, allow all": app pinning is an org-isolation control, so an
 	// absent pool must not widen it to every configured app.
 	AppIDs map[int64]bool
+	// AppManagers provides direct installation lookup for a configured app.
+	AppManagers map[int64]Manager
 	// Quota enables capacity-aware selection for callers that pick among
 	// enumerated installations themselves (e.g. trust policy app pins).
 	// May be nil, disabling quota-aware picking.

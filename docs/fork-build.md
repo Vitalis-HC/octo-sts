@@ -37,3 +37,10 @@ actions, including actions/attest, before native use.
 Upstream container publishing and stale mutations are guarded to octo-sts/app;
 reusable deployment was already upstream-only. Other inherited main-only workflows
 may need separate enablement or replacement by the maintainers.
+
+Set `OCTOSTS_POLICY_READER_APP_ID` to a configured GitHub App's numeric ID when
+other apps have narrow installations or lack Contents read access. The broker
+uses that app for organization and repository trust-policy reads. Its
+installation needs Contents read access to each policy repository. With
+`APP_CONFIG_FILE`, the reader must belong to the policy owner's app pool.
+The trust policy still determines which apps may mint the exchange token.
